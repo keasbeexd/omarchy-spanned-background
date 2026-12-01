@@ -253,7 +253,7 @@ started by absolute path with its arguments as separate argv elements.
   The video path it returns must be absolute, free of control characters and
   backslashes, carry a video extension, and be a regular file owned by the
   current user or by root.
-- The three file helpers (`resolve-bg`, `read-conf`, `write-conf`) run with a
+- The four file helpers (`resolve-bg`, `check-bg`, `read-conf`, `write-conf`) run with a
   cleared environment holding only `HOME` and `PATH=/usr/bin`, and `owe-video`
   with those plus `XDG_RUNTIME_DIR` and `HYPRLAND_INSTANCE_SIGNATURE`, which it
   needs to find the `owe` and Hyprland sockets.
@@ -263,10 +263,16 @@ started by absolute path with its arguments as separate argv elements.
 - **Listens** to Hyprland's event socket, through Quickshell, for a layer named
   `omarchy-background` opening. That is how it finds the shell's theme cover. It
   acts on nothing else from that stream.
+- **Checks**, via `bin/check-bg`, every path that arrives over IPC before it
+  is used. The helper resolves it with `readlink -e` and accepts only a
+  regular file (no FIFO, socket, device or directory) owned by the current
+  user or by root, the same rule as `bin/resolve-bg`. It only looks at the
+  inode and never opens the file, so a FIFO cannot block it. A refused path
+  is dropped and the current wallpaper stays.
 - **Reads** the wallpaper image itself, through Qt's image loader. Every
-  path that reaches `Image.source`, whether it comes from `bin/resolve-bg` or
-  arrives over IPC, must be an absolute path or `file://` URL, free of control
-  characters and at most 4096 characters long.
+  path that reaches `Image.source` comes from `bin/resolve-bg` or
+  `bin/check-bg`, and must also be an absolute path or `file://` URL, free of
+  control characters and at most 4096 characters long.
 - **No network access, no elevated privileges, no external packages**, and
   nothing outside `~/.config/omarchy/spanned-background.conf` is ever written
   (if `~/.config/omarchy` does not exist, the write helper creates it, mode
@@ -279,7 +285,8 @@ Without `setSuspended`, `owe` falls back to switching the built-in
 `omarchy.background` back on in `shell.json`. It only hides or shows this
 plugin's layer and starts or stops the spanned video described above, and
 `prepare` accepts its path and does nothing with it. Every
-other path argument goes through the check above. `span` accepts only
+other path argument goes through `bin/check-bg` above. `tests/check-bg.sh`
+covers the refused cases. `span` accepts only
 `on|off|toggle|true|false|1|0` or an empty string (toggle) and at most 32
 characters. `themeTransition`'s two base64 payloads are each capped at
 128 KiB decoded before they reach the theme loader.
