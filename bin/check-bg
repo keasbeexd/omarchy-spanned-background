@@ -1,0 +1,67 @@
+#!/usr/bin/bash
+# Validate wallpaper paths that arrive over the `background` IPC target before
+# the shell hands any of them to Qt's image loader.
+#
+# Usage: check-bg <from> <path> <final>
+#
+# Each argument may be empty. Each non-empty one is resolved canonically and
+# must be a regular file (not a symlink, FIFO, socket, device or directory)
+# owned by the current user or by root, the same rule as bin/resolve-bg. The
+# file itself is never opened: `readlink -f` and `stat` only look at inodes, so
+# a FIFO at the named path cannot block this helper or, afterwards, the shell.
+#
+# Prints "<from>\t<path>\t<final>" with each field the canonical path, or empty
+# when that argument was empty or refused. A refused <path> prints nothing at
+# all, so the caller drops the whole request. Tabs and newlines cannot appear
+# in a field: control characters are refused.
+
+set -uo pipefail
+
+MAX_PATH=4096
+
+bytelen() { local LC_ALL=C; printf '%s' "${#1}"; }
+
+uid=$(/usr/bin/id -u)
+
+check() {
+  local p=$1 canon owner
+  [ -n "$p" ] || return 1
+  [ "$(bytelen "$p")" -le "$MAX_PATH" ] || return 1
+  case "$p" in
+    *[[:cntrl:]]*) return 1 ;;
+  esac
+  case "$p" in
+    file://*) p=${p#file://} ;;
+  esac
+  case "$p" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  canon=$(/usr/bin/readlink -e -- "$p" 2>/dev/null | /usr/bin/head -c $((MAX_PATH + 1))) || return 1
+  [ -n "$canon" ] || return 1
+  [ "$(bytelen "$canon")" -le "$MAX_PATH" ] || return 1
+  case "$canon" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  case "$canon" in
+    *[[:cntrl:]]*) return 1 ;;
+  esac
+  # One lstat of the canonical name: type and owner together. %F is "regular
+  # file" or "regular empty file" only for S_ISREG.
+  local info
+  info=$(/usr/bin/stat -c '%F|%u' -- "$canon" 2>/dev/null) || return 1
+  case "$info" in
+    "regular file|$uid"|"regular file|0"|"regular empty file|$uid"|"regular empty file|0") ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "$canon"
+}
+
+[ "$#" -eq 3 ] || exit 0
+
+path=$(check "$2") || exit 0
+from=$(check "$1") || from=""
+final=$(check "$3") || final=""
+
+printf '%s\t%s\t%s' "$from" "$path" "$final"

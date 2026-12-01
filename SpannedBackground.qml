@@ -133,8 +133,10 @@ Item {
   // short absolute filesystem paths or `file://` URLs; anything else -- an
   // http(s)/data/qrc URL, a relative path, embedded control characters, or a
   // string too long to be a real path -- would let a same-UID caller steer
-  // Image.source through Qt's URL layer to fetch remote content, decode a
-  // hostile SVG, or block on a FIFO. Reject rather than sanitise.
+  // Image.source through Qt's URL layer to fetch remote content or decode a
+  // hostile SVG. Reject rather than sanitise. This is a syntax check only: it
+  // cannot tell a regular file from a FIFO or a device. That is bin/check-bg's
+  // job for IPC paths, and bin/resolve-bg's for the background link.
   function normalisePath(p) {
     if (typeof p !== "string") return ""
     var s = p
@@ -153,9 +155,8 @@ Item {
     var body = s
     if (s.substring(0, 7) === "file://") body = s.substring(7)
     else if (s.charAt(0) !== "/") return ""
-    // Absolute paths only. Do not attempt to canonicalise here; the caller
-    // will hand this off to Image.source, which will treat the string as a
-    // filesystem path and fail closed on anything the FS refuses.
+    // Absolute paths only. Canonicalising and the file-type check happen in
+    // the helpers, before a path reaches this point.
     if (body.length === 0 || body.charAt(0) !== "/") return ""
     return s
   }
@@ -248,6 +249,56 @@ Item {
     oldBackground = cleanFrom || displayedBackground
     incomingBackground = cleanPath
     revealProgress = 0
+  }
+
+  // IPC paths are checked by bin/check-bg before anything is assigned, so a
+  // FIFO, device or directory named over IPC never reaches Qt's image loader.
+  // One check runs at a time. A request that arrives meanwhile replaces any
+  // queued one: only the newest wallpaper matters.
+  property var queuedIpcRequest: null
+
+  function requestBackground(req) {
+    if (!normalisePath(req.path)) {
+      // A theme switch still applies its colors when its path is refused,
+      // as it did before the check existed.
+      if (req.theme) {
+        setPendingTheme(req.colors, req.shell)
+        if (!incomingBackground || revealProgress >= 1) applyPendingTheme()
+      }
+      return
+    }
+    queuedIpcRequest = req
+    if (!checkBgProc.running) startBackgroundCheck()
+  }
+
+  function startBackgroundCheck() {
+    var req = queuedIpcRequest
+    queuedIpcRequest = null
+    if (!req) return
+    checkBgProc.request = req
+    checkBgProc.buffer = ""
+    checkBgProc.overflow = false
+    checkBgProc.command = [root.helperBin + "/check-bg",
+                           normalisePath(req.from), normalisePath(req.path), normalisePath(req.final)]
+    checkBgProc.running = true
+  }
+
+  function applyCheckedBackground(req, payload) {
+    var fields = String(payload || "").split("\t")
+    var ok = fields.length === 3 && fields[1] !== ""
+    if (req.theme) {
+      if (ok) transitionBackgroundWithTheme(fields[0], fields[1], fields[2] || fields[1], req.colors, req.shell)
+      else {
+        setPendingTheme(req.colors, req.shell)
+        if (!incomingBackground || revealProgress >= 1) applyPendingTheme()
+      }
+      return
+    }
+    if (!ok) {
+      console.warn("spanned-background: background path refused (not a regular file owned by you or root)")
+      return
+    }
+    transitionBackground(fields[0], fields[1], fields[2] || fields[1], req.instant, false)
   }
 
   function setPendingTheme(colorsB64, shellB64) {
@@ -421,7 +472,7 @@ Item {
   // per-Process pieces below add QML-side deadlines and Component.onDestruction
   // teardown on top of that.
   //
-  // The three file helpers only need HOME, so they run with a cleared
+  // The file helpers only need HOME, so they run with a cleared
   // environment: nothing like BASH_ENV or a prepended PATH rides in.
   // ---------------------------------------------------------------------
 
@@ -496,6 +547,51 @@ Item {
     onRunningChanged: {
       if (running) resolveBgWatchdog.restart()
       else resolveBgWatchdog.stop()
+    }
+  }
+
+  // Checks the paths of one IPC request; see requestBackground. Argv only, so
+  // the paths are separate elements, never spliced into a shell string.
+  Process {
+    id: checkBgProc
+    clearEnvironment: true
+    environment: ({ "HOME": root.home, "PATH": "/usr/bin" })
+
+    property var request: null
+    property string buffer: ""
+    property bool overflow: false
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        if (checkBgProc.overflow) return
+        if (checkBgProc.buffer.length + chunk.length > 3 * root.maxPathBytes + 2) {
+          checkBgProc.overflow = true
+          checkBgProc.buffer = ""
+          checkBgProc.signal(15)
+          checkBgKillTimer.restart()
+          return
+        }
+        checkBgProc.buffer += chunk
+      }
+    }
+    onExited: {
+      checkBgWatchdog.stop()
+      checkBgKillTimer.stop()
+      var payload = checkBgProc.buffer
+      var req = checkBgProc.request
+      checkBgProc.buffer = ""
+      checkBgProc.request = null
+      if (checkBgProc.overflow) {
+        checkBgProc.overflow = false
+        payload = ""
+      }
+      // A newer request supersedes this one, theme and all.
+      if (req && !root.queuedIpcRequest) root.applyCheckedBackground(req, payload)
+      if (root.queuedIpcRequest) Qt.callLater(root.startBackgroundCheck)
+    }
+    onRunningChanged: {
+      if (running) checkBgWatchdog.restart()
+      else checkBgWatchdog.stop()
     }
   }
 
@@ -607,6 +703,8 @@ Item {
   Timer { id: pickThemeKillTimer;  interval: 2000;  repeat: false; onTriggered: if (pickThemeProc.running) pickThemeProc.signal(9) }
   Timer { id: resolveBgWatchdog;   interval: 10000; repeat: false; onTriggered: if (resolveBgProc.running) { resolveBgProc.signal(15); resolveBgKillTimer.restart() } }
   Timer { id: resolveBgKillTimer;  interval: 2000;  repeat: false; onTriggered: if (resolveBgProc.running) resolveBgProc.signal(9) }
+  Timer { id: checkBgWatchdog;     interval: 5000;  repeat: false; onTriggered: if (checkBgProc.running)   { checkBgProc.signal(15);   checkBgKillTimer.restart() } }
+  Timer { id: checkBgKillTimer;    interval: 2000;  repeat: false; onTriggered: if (checkBgProc.running)   checkBgProc.signal(9) }
   Timer { id: spanReadWatchdog;    interval: 5000;  repeat: false; onTriggered: if (spanReadProc.running)  { spanReadProc.signal(15);  spanReadKillTimer.restart() } }
   Timer { id: spanReadKillTimer;   interval: 2000;  repeat: false; onTriggered: if (spanReadProc.running)  spanReadProc.signal(9) }
   Timer { id: spanWriteWatchdog;   interval: 5000;  repeat: false; onTriggered: if (spanWriteProc.running) { spanWriteProc.signal(15); spanWriteKillTimer.restart() } }
@@ -621,12 +719,14 @@ Item {
       root.refreshBackground()
     }
 
+    // Every path below goes through bin/check-bg (requestBackground) before
+    // it is assigned.
     function set(path: string): void {
-      root.setBackground(path, false)
+      root.requestBackground({ from: "", path: path, final: path, instant: false })
     }
 
     function setInstant(path: string): void {
-      root.setBackground(path, true)
+      root.requestBackground({ from: "", path: path, final: path, instant: true })
     }
 
     // owe calls this to hand the desktop over and back. Without it the call
@@ -642,11 +742,12 @@ Item {
     }
 
     function transition(fromPath: string, path: string): void {
-      root.transitionBackground(fromPath, path, path, false, false)
+      root.requestBackground({ from: fromPath, path: path, final: path, instant: false })
     }
 
     function themeTransition(fromPath: string, path: string, finalPath: string, colorsB64: string, shellB64: string): void {
-      root.transitionBackgroundWithTheme(fromPath, path, finalPath, colorsB64, shellB64)
+      root.requestBackground({ from: fromPath, path: path, final: finalPath, instant: false,
+                               theme: true, colors: colorsB64, shell: shellB64 })
     }
 
     // Extra: omarchy-shell -q background span on|off|toggle
@@ -781,7 +882,7 @@ Item {
   // SIGTERM to the wrapper; the picker helpers forward it to `timeout`, which
   // signals the picker's whole process group.
   Component.onDestruction: {
-    var procs = [pickBgProc, pickThemeProc, resolveBgProc, spanReadProc, spanWriteProc, videoProc]
+    var procs = [pickBgProc, pickThemeProc, resolveBgProc, checkBgProc, spanReadProc, spanWriteProc, videoProc]
     for (var i = 0; i < procs.length; i++) {
       if (procs[i].running) procs[i].signal(15)
     }
