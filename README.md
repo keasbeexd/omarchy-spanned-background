@@ -102,7 +102,8 @@ It does **not** delete:
 - `~/.config/omarchy/spanned-background.conf` — the one-line file holding
   `span=on` or `span=off`. Delete it manually if you want no trace.
 - `~/.cache/keasbeexd.spanned-background/` — copies of the last few
-  wallpapers, which the image loader reads (see Security). Delete it manually
+  wallpapers, and links to or copies of the last two spanned videos, which
+  the shell reads (see Security). Delete it manually
   if you want no trace.
 - In the unlikely case the shell was killed in the middle of saving that file,
   a stray `~/.config/omarchy/.spanned-background.XXXXXXXXXX` temporary (same
@@ -261,8 +262,9 @@ started by absolute path with its arguments as separate argv elements.
   with those plus `XDG_RUNTIME_DIR` and `HYPRLAND_INSTANCE_SIGNATURE`, which it
   needs to find the `owe` and Hyprland sockets.
 - **Reads** the video `owe` is playing, through Qt Multimedia, in the same
-  shell process. Only a path from `bin/owe-video` reaches the player. Paths
-  arriving over IPC do not.
+  shell process. Only a path from `bin/owe-video` is played, and the player
+  gets that path's private name from `bin/check-bg`, never the path itself.
+  Paths arriving over IPC are not played.
 - **Listens** to Hyprland's event socket, through Quickshell, for a layer named
   `omarchy-background` opening. That is how it finds the shell's theme cover. It
   acts on nothing else from that stream.
@@ -290,9 +292,12 @@ started by absolute path with its arguments as separate argv elements.
   name the caller gave, so changing what that name points at after the check
   changes nothing it reads. Snapshots are named by the source's device, inode,
   size and modification time, so the same wallpaper reuses its snapshot, and
-  only the newest eight are kept. A video is checked the same way but not
-  copied, because the image loader never opens one (see the video layer
-  below).
+  only the newest eight are kept. A video gets the same treatment, so the
+  media player never opens a caller's path either: a hard link to the checked
+  inode, made from the open descriptor through `/proc/self/fd`, or where
+  linking is refused (another filesystem, a root-owned theme intro) a copy of
+  at most 1 GiB. A longer video is refused and `owe` keeps playing it per
+  monitor. The newest two are kept.
 - **No network access, no elevated privileges, no external packages**
   (`python3` is an Omarchy dependency), and nothing is ever written outside
   `~/.config/omarchy/spanned-background.conf` and the snapshot directory above

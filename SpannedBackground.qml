@@ -136,9 +136,14 @@ Item {
     stillUrls = keep
   }
 
+  // Canonical video path -> its private name from bin/check-bg (a hard link
+  // to the checked inode, or a copy). The media player gets only these, never
+  // the path owe reported, so the file it opens is the one that was checked.
+  property var videoUrls: ({})
+
   function mediaUrl(path) {
-    if (path.substring(0, 7) === "file://") return path
-    return Util.fileUrl(path)
+    if (!path) return ""
+    return videoUrls[path] || ""
   }
 
   function isNum(v) {
@@ -479,8 +484,45 @@ Item {
     videoLoop = !intro
     videoPaused = !intro && fields[1] === "1"
     if (path === videoPath) return
+    if (!videoUrls[path]) {
+      checkVideo(path)
+      return
+    }
+    showVideo(path)
+  }
+
+  function showVideo(path) {
+    if (!oweActive || !canSpanVideo || path === videoPath || !videoUrls[path]) return
     if (videoPath) videoLoader.item.swapTo(path)
     else videoPath = path
+  }
+
+  // One video check at a time; owe-video reports the same path every poll,
+  // so a check already running for it is not started again.
+  function checkVideo(path) {
+    if (checkVideoProc.running) return
+    checkVideoProc.path = path
+    checkVideoProc.buffer = ""
+    checkVideoProc.overflow = false
+    checkVideoProc.command = [root.helperBin + "/check-bg", "", path, ""]
+    checkVideoProc.running = true
+  }
+
+  function applyCheckedVideo(path, payload) {
+    var fields = String(payload || "").split("\t")
+    var url = fields.length === 6 && fields[2] === path ? fields[3] : ""
+    if (url.substring(0, 8) !== "file:///") {
+      console.warn("spanned-background: video refused (not a regular file owned by you or root, or over 1 GiB to copy)")
+      videoRefused = path
+      return
+    }
+    var keep = {}
+    keep[path] = url
+    var refs = [videoPath, videoLoader.item ? videoLoader.item.nextPath : ""]
+    for (var i = 0; i < refs.length; i++)
+      if (refs[i] && videoUrls[refs[i]]) keep[refs[i]] = videoUrls[refs[i]]
+    videoUrls = keep
+    showVideo(path)
   }
 
   function applySpan(enabled, persist) {
@@ -636,6 +678,43 @@ Item {
     }
   }
 
+  // Gives a video owe reports its private name; see checkVideo.
+  Process {
+    id: checkVideoProc
+    clearEnvironment: true
+    environment: ({ "HOME": root.home, "PATH": "/usr/bin" })
+
+    property string path: ""
+    property string buffer: ""
+    property bool overflow: false
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        if (checkVideoProc.overflow) return
+        if (checkVideoProc.buffer.length + chunk.length > 4 * root.maxPathBytes + 32) {
+          checkVideoProc.overflow = true
+          checkVideoProc.buffer = ""
+          checkVideoProc.signal(15)
+          checkVideoKillTimer.restart()
+          return
+        }
+        checkVideoProc.buffer += chunk
+      }
+    }
+    onExited: {
+      checkVideoWatchdog.stop()
+      checkVideoKillTimer.stop()
+      var payload = checkVideoProc.overflow ? "" : checkVideoProc.buffer
+      checkVideoProc.buffer = ""
+      checkVideoProc.overflow = false
+      root.applyCheckedVideo(checkVideoProc.path, payload)
+    }
+    onRunningChanged: {
+      if (running) checkVideoWatchdog.restart()
+      else checkVideoWatchdog.stop()
+    }
+  }
+
   Process {
     id: videoProc
     command: [root.helperBin + "/owe-video"]
@@ -745,6 +824,9 @@ Item {
   Timer { id: resolveBgWatchdog;   interval: 10000; repeat: false; onTriggered: if (resolveBgProc.running) { resolveBgProc.signal(15); resolveBgKillTimer.restart() } }
   Timer { id: resolveBgKillTimer;  interval: 2000;  repeat: false; onTriggered: if (resolveBgProc.running) resolveBgProc.signal(9) }
   Timer { id: checkBgWatchdog;     interval: 15000; repeat: false; onTriggered: if (checkBgProc.running)   { checkBgProc.signal(15);   checkBgKillTimer.restart() } }
+  // A video that cannot be linked is copied, up to 1 GiB.
+  Timer { id: checkVideoWatchdog;  interval: 60000; repeat: false; onTriggered: if (checkVideoProc.running) { checkVideoProc.signal(15); checkVideoKillTimer.restart() } }
+  Timer { id: checkVideoKillTimer; interval: 2000;  repeat: false; onTriggered: if (checkVideoProc.running) checkVideoProc.signal(9) }
   Timer { id: checkBgKillTimer;    interval: 2000;  repeat: false; onTriggered: if (checkBgProc.running)   checkBgProc.signal(9) }
   Timer { id: spanReadWatchdog;    interval: 5000;  repeat: false; onTriggered: if (spanReadProc.running)  { spanReadProc.signal(15);  spanReadKillTimer.restart() } }
   Timer { id: spanReadKillTimer;   interval: 2000;  repeat: false; onTriggered: if (spanReadProc.running)  spanReadProc.signal(9) }
@@ -923,7 +1005,7 @@ Item {
   // SIGTERM to the wrapper; the picker helpers forward it to `timeout`, which
   // signals the picker's whole process group.
   Component.onDestruction: {
-    var procs = [pickBgProc, pickThemeProc, resolveBgProc, checkBgProc, spanReadProc, spanWriteProc, videoProc]
+    var procs = [pickBgProc, pickThemeProc, resolveBgProc, checkBgProc, checkVideoProc, spanReadProc, spanWriteProc, videoProc]
     for (var i = 0; i < procs.length; i++) {
       if (procs[i].running) procs[i].signal(15)
     }
