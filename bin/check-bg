@@ -22,16 +22,22 @@ handed over by its own name:
    renamed into place, so it is a regular file holding the bytes that were
    checked.
 
-The shell gets the snapshot's file:// URL and uses it as given. Changing what
-the original path points at afterwards changes nothing Qt opens.
+The shell gets the snapshot's file:// URL and hands it to the image loader as
+given. Changing what the original path points at afterwards changes nothing Qt
+opens. The canonical path comes back too, as the name the shell shows and
+compares (Omarchy reads the background service's paths), never as something
+to open.
 
 A video is not copied: the image loader never opens one (the shell's video
 layer plays only the file bin/owe-video reports), so a video gets steps 1 and
 2 and comes back as its canonical file:// URL.
 
-Prints "<from>\t<path>\t<final>", each field a file:// URL, or empty when that
-argument was empty or refused. A refused <path> prints nothing at all, so the
-caller drops the whole request.
+Prints six tab-separated fields, a pair per argument in order (from, path,
+final): the canonical path, then the file:// URL to load (the snapshot; for a
+video, the canonical path's URL). Both are empty when that argument was empty
+or refused. A refused <path> prints nothing at all, so the caller drops the
+whole request. Neither field can hold a tab or newline: control characters are
+refused.
 
 Snapshots are named by the source's device, inode, size and mtime, so the same
 wallpaper reuses its snapshot. The newest few are kept and older ones removed.
@@ -233,20 +239,20 @@ def main(argv):
         except Refused:
             if required:
                 raise
-            return ""
+            return ["", ""]
         try:
             if is_video:
-                return file_url(canon)
+                return [canon, file_url(canon)]
             if state["dir"] is None:
                 state["dir"] = private_dir()
             dir_fd, real = state["dir"]
             name = snapshot(fd, st, canon, dir_fd)
             made.append(name)
-            return file_url(os.path.join(real, name))
+            return [canon, file_url(os.path.join(real, name))]
         except (Refused, OSError):
             if required:
                 raise Refused
-            return ""
+            return ["", ""]
         finally:
             os.close(fd)
 
@@ -254,7 +260,7 @@ def main(argv):
         path = one(argv[1], True)
     except Refused:
         return
-    fields = [one(argv[0], False), path, one(argv[2], False)]
+    fields = one(argv[0], False) + path + one(argv[2], False)
     if state["dir"] is not None:
         try:
             prune(state["dir"][0], set(made))

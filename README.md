@@ -277,7 +277,11 @@ started by absolute path with its arguments as separate argv elements.
   snapshot in `~/.cache/keasbeexd.spanned-background/stills` (directory mode
   700, opened without following symlinks; snapshot mode 600, created
   `O_EXCL | O_NOFOLLOW` under a random name and renamed into place). The shell
-  gets the snapshot's `file://` URL. A refused path is dropped and the current
+  gets the canonical path and the snapshot's `file://` URL. The path is only a
+  name: the background state keeps it because Omarchy's shell reads
+  `currentBackground` and `displayedBackground` as paths and calls
+  `setBackground` directly, which goes through this helper too. The URL is the
+  only thing the image loader gets. A refused path is dropped and the current
   wallpaper stays.
 - **Reads** the wallpaper image itself, through Qt's image loader, and only
   from those snapshots: `Image.source` is set to the URL `bin/check-bg`
