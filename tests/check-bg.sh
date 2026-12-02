@@ -83,8 +83,32 @@ IFS=$'\t' read -r p1 u1 p2 u2 p3 u3 <<<"$out"
 is_snapshot_of "from becomes a snapshot" "$u1" "$dir/other.png"
 [ "$p1" = "$canon_other" ] && [ "$p2" = "$canon" ] && [ "$u2" = "$url" ] && [ "$p3" = "$p1" ] && [ "$u3" = "$u1" ] \
   && ok "six fields in order" || bad "six fields: [$out]"
-want_clip=$(python3 -I -c 'import sys, urllib.parse as u; print("file://" + "/".join(u.quote(s, safe="") for s in sys.argv[1].split("/")), end="")' "$canon_clip")
-expect "video is checked, not copied"   "		$canon_clip	$want_clip		" "" "$dir/clip.mp4" ""
+# A video gets a private name too: a hard link to the checked inode here,
+# a copy when the source is on another filesystem.
+clip_url=$(field 4 "" "$dir/clip.mp4" "")
+clip_path=$(local_path "$clip_url" 2>/dev/null)
+case "$clip_path" in
+  "$stills"/*.mp4)
+    [ "$(stat -c %d:%i -- "$clip_path")" = "$(stat -c %d:%i -- "$dir/clip.mp4")" ] \
+      && ok "video gets a hard link to the checked inode" || bad "video link is a different inode" ;;
+  *) bad "video URL is not a private name: [$clip_url]" ;;
+esac
+[ "$(field 3 "" "$dir/clip.mp4" "")" = "$canon_clip" ] && ok "video canonical path comes back" || bad "video canonical path"
+rm -- "$dir/clip.mp4"; mkfifo "$dir/clip.mp4"
+[ -f "$clip_path" ] && [ ! -p "$clip_path" ] && ok "video path swapped for a FIFO: private name unaffected" || bad "video swap reaches the private name"
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  shm=$(mktemp -d /dev/shm/check-bg.XXXXXX)
+  head -c 1024 /dev/urandom >"$shm/far.webm"
+  far_url=$(field 4 "" "$shm/far.webm" "")
+  far_path=$(local_path "$far_url" 2>/dev/null)
+  if [ -f "$far_path" ] && cmp -s -- "$far_path" "$shm/far.webm" \
+     && [ "$(stat -c %i -- "$far_path")" != "$(stat -c %i -- "$shm/far.webm")" ]; then
+    ok "video on another filesystem is copied"
+  else
+    bad "video on another filesystem: [$far_url]"
+  fi
+  rm -rf -- "$shm"
+fi
 
 # --- the gap this helper closes -----------------------------------------------
 # Once the helper has answered, replacing the original with a FIFO must not
@@ -143,8 +167,10 @@ for i in $(seq 1 12); do
   touch -d "@$((1700000000 + i))" "$dir/p$i.jpg"
   run "" "$dir/p$i.jpg" "" >/dev/null
 done
-count=$(find "$stills" -type f | wc -l)
-[ "$count" -le 8 ] && ok "old snapshots pruned ($count kept)" || bad "snapshots not pruned: $count"
+count=$(find "$stills" -type f ! -name '*.mp4' ! -name '*.webm' | wc -l)
+videos=$(find "$stills" -type f \( -name '*.mp4' -o -name '*.webm' \) | wc -l)
+[ "$count" -le 8 ] && ok "old still snapshots pruned ($count kept)" || bad "stills not pruned: $count"
+[ "$videos" -le 2 ] && ok "video names capped ($videos kept)" || bad "videos not pruned: $videos"
 
 # --- the shell ----------------------------------------------------------------
 # No IPC method may assign a path without going through requestBackground.
@@ -163,6 +189,12 @@ if /usr/bin/awk '/function setBackground/,/^  \}$/' "$qml" | grep -q 'requestBac
   ok 'setBackground exists and goes through bin/check-bg'
 else
   bad 'setBackground missing or unchecked'
+fi
+# The media player gets private names only, never a path.
+if /usr/bin/awk '/function mediaUrl/,/^  \}$/' "$qml" | grep -q 'fileUrl'; then
+  bad 'mediaUrl turns a path into a URL'
+else
+  ok 'mediaUrl only returns checked private names'
 fi
 # The image loader gets snapshot URLs only, never a path.
 if /usr/bin/awk '/function imageUrl/,/^  \}$/' "$qml" | grep -q 'fileUrl'; then
