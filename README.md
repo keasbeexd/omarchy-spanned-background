@@ -101,6 +101,9 @@ It does **not** delete:
 
 - `~/.config/omarchy/spanned-background.conf` — the one-line file holding
   `span=on` or `span=off`. Delete it manually if you want no trace.
+- `~/.cache/keasbeexd.spanned-background/` — copies of the last few
+  wallpapers, which the image loader reads (see Security). Delete it manually
+  if you want no trace.
 - In the unlikely case the shell was killed in the middle of saving that file,
   a stray `~/.config/omarchy/.spanned-background.XXXXXXXXXX` temporary (same
   one-line content) can remain next to it. It is safe to delete.
@@ -223,8 +226,8 @@ started by absolute path with its arguments as separate argv elements.
   `~/.local/state/omarchy/current/background`. The helper caps `readlink`
   output at 4096 bytes, refuses anything that is not a regular file owned by
   the current user or by root (stock theme wallpapers live under
-  `/usr/share/omarchy/themes/`), and rejects paths with control characters
-  before the result reaches the wallpaper renderer.
+  `/usr/share/omarchy/themes/`), and rejects paths with control characters.
+  Its result then goes through `bin/check-bg` like any IPC path.
 - **Reads**, via `bin/read-conf`, `~/.config/omarchy/spanned-background.conf`
   using `dd iflag=nofollow,nonblock,count_bytes,fullblock bs=1` for at most 129
   bytes, so a symlink or FIFO planted at that name is refused rather than
@@ -263,18 +266,32 @@ started by absolute path with its arguments as separate argv elements.
 - **Listens** to Hyprland's event socket, through Quickshell, for a layer named
   `omarchy-background` opening. That is how it finds the shell's theme cover. It
   acts on nothing else from that stream.
-- **Checks**, via `bin/check-bg`, every path that arrives over IPC before it
-  is used. The helper resolves it with `readlink -e` and accepts only a
-  regular file (no FIFO, socket, device or directory) owned by the current
-  user or by root, the same rule as `bin/resolve-bg`. It only looks at the
-  inode and never opens the file, so a FIFO cannot block it. A refused path
-  is dropped and the current wallpaper stays.
-- **Reads** the wallpaper image itself, through Qt's image loader. Every
-  path that reaches `Image.source` comes from `bin/resolve-bg` or
-  `bin/check-bg`, and must also be an absolute path or `file://` URL, free of
-  control characters and at most 4096 characters long.
-- **No network access, no elevated privileges, no external packages**, and
-  nothing outside `~/.config/omarchy/spanned-background.conf` is ever written
+- **Checks and snapshots**, via `bin/check-bg` (Python, run as
+  `python3 -I`), every wallpaper path before the image loader sees it, from
+  IPC and from `bin/resolve-bg` alike. The helper resolves the path
+  canonically and refuses, before opening anything, whatever is not a regular
+  file owned by the current user or by root, so a FIFO, socket, device or
+  directory is never opened. It then opens the canonical name with
+  `O_NOFOLLOW | O_NONBLOCK`, checks the open descriptor again (regular file,
+  same inode, same owner rule, at most 256 MiB), and copies its bytes into a
+  snapshot in `~/.cache/keasbeexd.spanned-background/stills` (directory mode
+  700, opened without following symlinks; snapshot mode 600, created
+  `O_EXCL | O_NOFOLLOW` under a random name and renamed into place). The shell
+  gets the snapshot's `file://` URL. A refused path is dropped and the current
+  wallpaper stays.
+- **Reads** the wallpaper image itself, through Qt's image loader, and only
+  from those snapshots: `Image.source` is set to the URL `bin/check-bg`
+  printed, verbatim. Checking a path and letting Qt open it by name would
+  leave a gap in which the name could be pointed at a FIFO; Qt never opens a
+  name the caller gave, so changing what that name points at after the check
+  changes nothing it reads. Snapshots are named by the source's device, inode,
+  size and modification time, so the same wallpaper reuses its snapshot, and
+  only the newest eight are kept. A video is checked the same way but not
+  copied, because the image loader never opens one (see the video layer
+  below).
+- **No network access, no elevated privileges, no external packages**
+  (`python3` is an Omarchy dependency), and nothing is ever written outside
+  `~/.config/omarchy/spanned-background.conf` and the snapshot directory above
   (if `~/.config/omarchy` does not exist, the write helper creates it, mode
   700, so it has somewhere to put that file).
 
@@ -286,7 +303,8 @@ Without `setSuspended`, `owe` falls back to switching the built-in
 plugin's layer and starts or stops the spanned video described above, and
 `prepare` accepts its path and does nothing with it. Every
 other path argument goes through `bin/check-bg` above. `tests/check-bg.sh`
-covers the refused cases. `span` accepts only
+covers the refused cases, a path swapped for a FIFO after the check, a FIFO
+planted at a snapshot's name, a symlinked snapshot directory and pruning. `span` accepts only
 `on|off|toggle|true|false|1|0` or an empty string (toggle) and at most 32
 characters. `themeTransition`'s two base64 payloads are each capped at
 128 KiB decoded before they reach the theme loader.

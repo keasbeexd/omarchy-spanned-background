@@ -1,9 +1,10 @@
 #!/usr/bin/bash
-# Regression tests for bin/check-bg, the gate on paths that arrive over the
-# `background` IPC target. Run from anywhere: tests/check-bg.sh
+# Regression tests for bin/check-bg, the gate every wallpaper path passes before
+# Qt's image loader sees it. Run from anywhere: tests/check-bg.sh
 #
 # Every case runs under a deadline, so a helper that opened a FIFO would fail
-# the test by timing out instead of hanging it.
+# the test by timing out instead of hanging it. HOME is a temporary directory,
+# so the snapshots land there.
 
 set -uo pipefail
 
@@ -13,34 +14,101 @@ qml="$here/SpannedBackground.qml"
 
 dir=$(mktemp -d)
 trap 'rm -rf -- "$dir"' EXIT
+home="$dir/home"
+mkdir -m 700 "$home"
+stills="$home/.cache/keasbeexd.spanned-background/stills"
 
 fail=0
-run() { /usr/bin/timeout -k 1 3 env -i HOME="$HOME" PATH=/usr/bin "$helper" "$@"; }
+run() { /usr/bin/timeout -k 1 5 env -i HOME="$home" PATH=/usr/bin "$helper" "$@"; }
+ok() { printf 'ok   %s\n' "$1"; }
+bad() { printf 'FAIL %s\n' "$1"; fail=1; }
+
+# Field n (1-3) of the helper's output for these arguments.
+field() { local n=$1; shift; run "$@" | /usr/bin/awk -F'\t' -v n="$n" '{ printf "%s", $n }'; }
+
+# The local path a file:// URL from the helper names.
+local_path() {
+  python3 -I -c 'import sys, urllib.parse as u; s = sys.argv[1]; assert s.startswith("file://"); print(u.unquote(s[7:]), end="")' "$1"
+}
 
 expect() {
   local name=$1 want=$2; shift 2
   local got rc
   got=$(run "$@"); rc=$?
   if [ "$rc" -ne 0 ]; then
-    printf 'FAIL %s: exit %s\n' "$name" "$rc"; fail=1
+    bad "$name: exit $rc"
   elif [ "$got" != "$want" ]; then
-    printf 'FAIL %s: got [%s] want [%s]\n' "$name" "$got" "$want"; fail=1
+    bad "$name: got [$got] want [$want]"
   else
-    printf 'ok   %s\n' "$name"
+    ok "$name"
   fi
 }
 
-printf 'x' >"$dir/wall.jpg"
-canon=$(readlink -f -- "$dir/wall.jpg")
+# A still comes back as a snapshot in the private cache holding the same bytes.
+is_snapshot_of() {
+  local name=$1 url=$2 src=$3 p
+  p=$(local_path "$url" 2>/dev/null) || { bad "$name: not a file URL: [$url]"; return; }
+  case "$p" in
+    "$stills"/*) ;;
+    *) bad "$name: [$p] is not in the snapshot directory"; return ;;
+  esac
+  if [ -L "$p" ] || [ ! -f "$p" ]; then bad "$name: snapshot is not a regular file"; return; fi
+  if ! cmp -s -- "$p" "$src"; then bad "$name: snapshot differs from the source"; return; fi
+  if [ "$(stat -c %a -- "$p")" != 600 ]; then bad "$name: snapshot mode $(stat -c %a -- "$p")"; return; fi
+  ok "$name"
+}
+
+head -c 4096 /dev/urandom >"$dir/wall.jpg"
+head -c 2048 /dev/urandom >"$dir/other.png"
 mkfifo "$dir/fifo.jpg"
 mkdir "$dir/dir.jpg"
 ln -s "$dir/wall.jpg" "$dir/link.jpg"
 ln -s "$dir/fifo.jpg" "$dir/fifolink.jpg"
 python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$dir/sock.jpg"
+printf 'v' >"$dir/clip.mp4"
+canon_clip=$(readlink -f -- "$dir/clip.mp4")
 
-expect "regular file accepted"          "	$canon	$canon" "" "$dir/wall.jpg" "$dir/wall.jpg"
-expect "file:// URL accepted"           "	$canon	" "" "file://$dir/wall.jpg" ""
-expect "symlink resolved to its target" "$canon	$canon	$canon" "$dir/link.jpg" "$dir/link.jpg" "$dir/link.jpg"
+# --- accepted ---------------------------------------------------------------
+url=$(field 2 "" "$dir/wall.jpg" "")
+is_snapshot_of "regular file becomes a snapshot" "$url" "$dir/wall.jpg"
+[ "$(stat -c %a -- "$stills")" = 700 ] && ok "snapshot directory is mode 700" || bad "snapshot directory mode"
+[ "$(field 2 "" "$dir/wall.jpg" "")" = "$url" ] && ok "same file reuses its snapshot" || bad "same file got a new snapshot"
+[ "$(field 2 "" "file://$dir/wall.jpg" "")" = "$url" ] && ok "file:// URL accepted" || bad "file:// URL"
+[ "$(field 2 "" "$dir/link.jpg" "")" = "$url" ] && ok "symlink resolved to its target" || bad "symlink"
+out=$(run "$dir/other.png" "$dir/wall.jpg" "$dir/other.png")
+IFS=$'\t' read -r f1 f2 f3 <<<"$out"
+is_snapshot_of "from becomes a snapshot" "$f1" "$dir/other.png"
+[ "$f2" = "$url" ] && [ "$f3" = "$f1" ] && ok "three fields in order" || bad "three fields: [$out]"
+want_clip=$(python3 -I -c 'import sys, urllib.parse as u; print("file://" + "/".join(u.quote(s, safe="") for s in sys.argv[1].split("/")), end="")' "$canon_clip")
+expect "video is checked, not copied"   "	$want_clip	" "" "$dir/clip.mp4" ""
+
+# --- the gap this helper closes -----------------------------------------------
+# Once the helper has answered, replacing the original with a FIFO must not
+# change what the returned URL names.
+cp -- "$dir/wall.jpg" "$dir/swap.jpg"
+swap_url=$(field 2 "" "$dir/swap.jpg" "")
+rm -- "$dir/swap.jpg"
+mkfifo "$dir/swap.jpg"
+swap_path=$(local_path "$swap_url")
+if [ -f "$swap_path" ] && [ ! -p "$swap_path" ] && cmp -s -- "$swap_path" "$dir/wall.jpg"; then
+  ok "path swapped for a FIFO after the check: URL still names the checked bytes"
+else
+  bad "path swap after the check reaches the returned URL"
+fi
+case "$swap_path" in
+  "$dir/swap.jpg") bad "returned URL is the caller's path" ;;
+  *) ok "returned URL is never the caller's path" ;;
+esac
+
+# Something planted at a snapshot's name is replaced, not used.
+plant=$(local_path "$url")
+rm -- "$plant"
+mkfifo "$plant"
+again=$(field 2 "" "$dir/wall.jpg" "")
+[ "$again" = "$url" ] && [ -f "$plant" ] && [ ! -p "$plant" ] && cmp -s -- "$plant" "$dir/wall.jpg" \
+  && ok "FIFO planted at a snapshot name is replaced" || bad "planted FIFO at snapshot name"
+
+# --- refused ------------------------------------------------------------------
 expect "FIFO refused"                   "" "" "$dir/fifo.jpg" "$dir/fifo.jpg"
 expect "symlink to FIFO refused"        "" "" "$dir/fifolink.jpg" ""
 expect "socket refused"                 "" "" "$dir/sock.jpg" ""
@@ -51,15 +119,49 @@ expect "relative path refused"          "" "" "wall.jpg" ""
 expect "http URL refused"               "" "" "http://127.0.0.1/wall.jpg" ""
 expect "control character refused"      "" "" "$dir/wall.jpg
 " ""
-expect "refused from and final dropped" "	$canon	" "$dir/fifo.jpg" "$dir/wall.jpg" "/dev/zero"
+expect "refused from and final dropped" "	$url	" "$dir/fifo.jpg" "$dir/wall.jpg" "/dev/zero"
 expect "wrong argument count refused"   "" "$dir/wall.jpg"
 
+# A symlink where the snapshot directory should be is not followed.
+home2="$dir/home2"
+mkdir -p "$home2/.cache" "$dir/elsewhere"
+ln -s "$dir/elsewhere" "$home2/.cache/keasbeexd.spanned-background"
+got=$(/usr/bin/timeout -k 1 5 env -i HOME="$home2" PATH=/usr/bin "$helper" "" "$dir/wall.jpg" "")
+if [ -z "$got" ] && [ -z "$(ls -A "$dir/elsewhere")" ]; then
+  ok "symlinked snapshot directory refused"
+else
+  bad "symlinked snapshot directory followed: [$got]"
+fi
+
+# --- pruning ------------------------------------------------------------------
+for i in $(seq 1 12); do
+  printf '%s' "$i" >"$dir/p$i.jpg"
+  touch -d "@$((1700000000 + i))" "$dir/p$i.jpg"
+  run "" "$dir/p$i.jpg" "" >/dev/null
+done
+count=$(find "$stills" -type f | wc -l)
+[ "$count" -le 8 ] && ok "old snapshots pruned ($count kept)" || bad "snapshots not pruned: $count"
+
+# --- the shell ----------------------------------------------------------------
 # No IPC method may assign a path without going through requestBackground.
 ipc=$(/usr/bin/awk '/IpcHandler \{/,/^  \}$/' "$qml")
-if printf '%s' "$ipc" | grep -Eq 'root\.(setBackground|transitionBackground|transitionBackgroundWithTheme)\('; then
-  echo 'FAIL IPC handler assigns a path without bin/check-bg'; fail=1
+if printf '%s' "$ipc" | grep -Eq 'root\.(applyBackground|transitionBackgroundWithTheme)\('; then
+  bad 'IPC handler assigns a path without bin/check-bg'
 else
-  echo 'ok   IPC handler routes every path through bin/check-bg'
+  ok 'IPC handler routes every path through bin/check-bg'
+fi
+# Only the checked result reaches the assignment, and it is not rewritten.
+callers=$(grep -nE '(^|[^.a-zA-Z])applyBackground\(' "$qml" | grep -v 'function applyBackground' | wc -l)
+[ "$callers" -eq 2 ] && ok 'applyBackground has only the two checked callers' || bad "applyBackground callers: $callers"
+if /usr/bin/awk '/function applyCheckedBackground/,/^  \}$/' "$qml" | grep -q normalisePath; then
+  bad 'checked URLs are normalised again'
+else
+  ok 'checked URLs are used verbatim'
+fi
+if grep -nE 'setBackground\(|transitionBackground\(' "$qml" >/dev/null; then
+  bad 'an unchecked setter still exists'
+else
+  ok 'no unchecked setter left'
 fi
 
 exit "$fail"
