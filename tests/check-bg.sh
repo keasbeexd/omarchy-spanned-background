@@ -69,24 +69,28 @@ printf 'v' >"$dir/clip.mp4"
 canon_clip=$(readlink -f -- "$dir/clip.mp4")
 
 # --- accepted ---------------------------------------------------------------
-url=$(field 2 "" "$dir/wall.jpg" "")
+url=$(field 4 "" "$dir/wall.jpg" "")
 is_snapshot_of "regular file becomes a snapshot" "$url" "$dir/wall.jpg"
 [ "$(stat -c %a -- "$stills")" = 700 ] && ok "snapshot directory is mode 700" || bad "snapshot directory mode"
-[ "$(field 2 "" "$dir/wall.jpg" "")" = "$url" ] && ok "same file reuses its snapshot" || bad "same file got a new snapshot"
-[ "$(field 2 "" "file://$dir/wall.jpg" "")" = "$url" ] && ok "file:// URL accepted" || bad "file:// URL"
-[ "$(field 2 "" "$dir/link.jpg" "")" = "$url" ] && ok "symlink resolved to its target" || bad "symlink"
+[ "$(field 4 "" "$dir/wall.jpg" "")" = "$url" ] && ok "same file reuses its snapshot" || bad "same file got a new snapshot"
+[ "$(field 4 "" "file://$dir/wall.jpg" "")" = "$url" ] && ok "file:// URL accepted" || bad "file:// URL"
+[ "$(field 4 "" "$dir/link.jpg" "")" = "$url" ] && ok "symlink resolved to its target" || bad "symlink"
+canon=$(readlink -f -- "$dir/wall.jpg")
+canon_other=$(readlink -f -- "$dir/other.png")
+[ "$(field 3 "" "$dir/link.jpg" "")" = "$canon" ] && ok "canonical path comes back beside the URL" || bad "canonical path"
 out=$(run "$dir/other.png" "$dir/wall.jpg" "$dir/other.png")
-IFS=$'\t' read -r f1 f2 f3 <<<"$out"
-is_snapshot_of "from becomes a snapshot" "$f1" "$dir/other.png"
-[ "$f2" = "$url" ] && [ "$f3" = "$f1" ] && ok "three fields in order" || bad "three fields: [$out]"
+IFS=$'\t' read -r p1 u1 p2 u2 p3 u3 <<<"$out"
+is_snapshot_of "from becomes a snapshot" "$u1" "$dir/other.png"
+[ "$p1" = "$canon_other" ] && [ "$p2" = "$canon" ] && [ "$u2" = "$url" ] && [ "$p3" = "$p1" ] && [ "$u3" = "$u1" ] \
+  && ok "six fields in order" || bad "six fields: [$out]"
 want_clip=$(python3 -I -c 'import sys, urllib.parse as u; print("file://" + "/".join(u.quote(s, safe="") for s in sys.argv[1].split("/")), end="")' "$canon_clip")
-expect "video is checked, not copied"   "	$want_clip	" "" "$dir/clip.mp4" ""
+expect "video is checked, not copied"   "		$canon_clip	$want_clip		" "" "$dir/clip.mp4" ""
 
 # --- the gap this helper closes -----------------------------------------------
 # Once the helper has answered, replacing the original with a FIFO must not
 # change what the returned URL names.
 cp -- "$dir/wall.jpg" "$dir/swap.jpg"
-swap_url=$(field 2 "" "$dir/swap.jpg" "")
+swap_url=$(field 4 "" "$dir/swap.jpg" "")
 rm -- "$dir/swap.jpg"
 mkfifo "$dir/swap.jpg"
 swap_path=$(local_path "$swap_url")
@@ -104,7 +108,7 @@ esac
 plant=$(local_path "$url")
 rm -- "$plant"
 mkfifo "$plant"
-again=$(field 2 "" "$dir/wall.jpg" "")
+again=$(field 4 "" "$dir/wall.jpg" "")
 [ "$again" = "$url" ] && [ -f "$plant" ] && [ ! -p "$plant" ] && cmp -s -- "$plant" "$dir/wall.jpg" \
   && ok "FIFO planted at a snapshot name is replaced" || bad "planted FIFO at snapshot name"
 
@@ -119,7 +123,7 @@ expect "relative path refused"          "" "" "wall.jpg" ""
 expect "http URL refused"               "" "" "http://127.0.0.1/wall.jpg" ""
 expect "control character refused"      "" "" "$dir/wall.jpg
 " ""
-expect "refused from and final dropped" "	$url	" "$dir/fifo.jpg" "$dir/wall.jpg" "/dev/zero"
+expect "refused from and final dropped" "		$canon	$url		" "$dir/fifo.jpg" "$dir/wall.jpg" "/dev/zero"
 expect "wrong argument count refused"   "" "$dir/wall.jpg"
 
 # A symlink where the snapshot directory should be is not followed.
@@ -153,12 +157,25 @@ fi
 # Only the checked result reaches the assignment, and it is not rewritten.
 callers=$(grep -nE '(^|[^.a-zA-Z])applyBackground\(' "$qml" | grep -v 'function applyBackground' | wc -l)
 [ "$callers" -eq 2 ] && ok 'applyBackground has only the two checked callers' || bad "applyBackground callers: $callers"
+# Omarchy's shell calls setBackground on the service directly; it must exist
+# and go through the check.
+if /usr/bin/awk '/function setBackground/,/^  \}$/' "$qml" | grep -q 'requestBackground('; then
+  ok 'setBackground exists and goes through bin/check-bg'
+else
+  bad 'setBackground missing or unchecked'
+fi
+# The image loader gets snapshot URLs only, never a path.
+if /usr/bin/awk '/function imageUrl/,/^  \}$/' "$qml" | grep -q 'fileUrl'; then
+  bad 'imageUrl turns a path into a URL'
+else
+  ok 'imageUrl only returns checked snapshot URLs'
+fi
 if /usr/bin/awk '/function applyCheckedBackground/,/^  \}$/' "$qml" | grep -q normalisePath; then
   bad 'checked URLs are normalised again'
 else
   ok 'checked URLs are used verbatim'
 fi
-if grep -nE 'setBackground\(|transitionBackground\(' "$qml" >/dev/null; then
+if grep -nE '(^|[^.a-zA-Z])transitionBackground\(' "$qml" >/dev/null; then
   bad 'an unchecked setter still exists'
 else
   ok 'no unchecked setter left'

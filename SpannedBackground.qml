@@ -110,14 +110,30 @@ Item {
     return /\.(mp4|m4v|mov|webm|mkv|avi)$/i.test(String(path || ""))
   }
 
+  // Canonical path -> snapshot URL, as bin/check-bg printed them. The
+  // background state above holds paths, because Omarchy's shell reads
+  // currentBackground and displayedBackground as paths (the switcher, the
+  // theme cover, `background selected`). The image loader never gets a path:
+  // it gets the snapshot this map names, and nothing at all for a path that
+  // was never checked.
+  property var stillUrls: ({})
+
   function imageUrl(path) {
-    if (isVideo(path)) return ""
-    // A path that already is a file:// URL goes straight through: Util.fileUrl
-    // prepends the scheme unconditionally, so handing it one would produce
-    // file://file:///... and Image.source would resolve nothing. An absolute
-    // path is the other accepted form -- see normalisePath.
-    if (path.substring(0, 7) === "file://") return path
-    return Util.fileUrl(path)
+    if (!path || isVideo(path)) return ""
+    return stillUrls[path] || ""
+  }
+
+  // Drops snapshots no background state refers to, after adding new ones.
+  function rememberStills(pairs) {
+    var keep = {}
+    var refs = [currentBackground, displayedBackground, incomingBackground, oldBackground, heldStill]
+    for (var i = 0; i < refs.length; i++) {
+      var p = refs[i]
+      if (!p) continue
+      if (pairs[p]) keep[p] = pairs[p]
+      else if (stillUrls[p]) keep[p] = stillUrls[p]
+    }
+    stillUrls = keep
   }
 
   function mediaUrl(path) {
@@ -209,9 +225,15 @@ Item {
     }
   }
 
-  // Takes only URLs exactly as bin/check-bg printed them (see
-  // applyCheckedBackground): a still is a snapshot in the plugin's private
-  // cache, never the name the caller gave. Nothing here rewrites them.
+  // Omarchy's shell calls this directly (services/BackgroundSwitch.qml), as
+  // it does on the stock service. It goes through bin/check-bg like IPC.
+  function setBackground(path, instant) {
+    requestBackground({ from: "", path: path, final: path, instant: !!instant, force: !!instant })
+  }
+
+  // Takes only canonical paths bin/check-bg printed, with their snapshots
+  // already in stillUrls (see applyCheckedBackground). Nothing here rewrites
+  // them, and the Images load stillUrls[path], never the path.
   function applyBackground(cleanFrom, cleanPath, cleanFinal, instant, force) {
     if (!force && cleanFinal === currentBackground) return
     currentBackground = cleanFinal
@@ -282,18 +304,25 @@ Item {
     checkBgProc.running = true
   }
 
-  // The helper prints three file:// URLs (or empty fields). Each is used
-  // verbatim; anything else in a field means the field is dropped.
-  function checkedUrl(field) {
-    return typeof field === "string" && field.substring(0, 8) === "file:///" ? field : ""
+  // The helper prints a (canonical path, file:// URL) pair per argument.
+  // Both are used verbatim; a pair that is not an absolute path and a file://
+  // URL is dropped.
+  function checkedPair(fields, i, pairs) {
+    var p = fields[i], u = fields[i + 1]
+    if (typeof p !== "string" || p.charAt(0) !== "/") return ""
+    if (typeof u !== "string" || u.substring(0, 8) !== "file:///") return ""
+    if (!isVideo(p)) pairs[p] = u
+    return p
   }
 
   function applyCheckedBackground(req, payload) {
     var fields = String(payload || "").split("\t")
-    var path = fields.length === 3 ? checkedUrl(fields[1]) : ""
+    var pairs = {}
+    var path = fields.length === 6 ? checkedPair(fields, 2, pairs) : ""
     var ok = path !== ""
-    var from = ok ? checkedUrl(fields[0]) : ""
-    var last = ok ? (checkedUrl(fields[2]) || path) : ""
+    var from = ok ? checkedPair(fields, 0, pairs) : ""
+    var last = ok ? (checkedPair(fields, 4, pairs) || path) : ""
+    if (ok) stillUrls = Object.assign({}, stillUrls, pairs)
     if (req.theme) {
       if (ok) transitionBackgroundWithTheme(from, path, last, req.colors, req.shell)
       else {
@@ -306,7 +335,8 @@ Item {
       console.warn("spanned-background: background path refused (not a regular file owned by you or root)")
       return
     }
-    applyBackground(from, path, last, req.instant, false)
+    applyBackground(from, path, last, req.instant, !!req.force)
+    rememberStills(pairs)
   }
 
   function setPendingTheme(colorsB64, shellB64) {
@@ -345,6 +375,7 @@ Item {
 
   function transitionBackgroundWithTheme(fromPath, path, finalPath, colorsB64, shellB64) {
     applyBackground(fromPath, path, finalPath, false, true)
+    rememberStills({})
     setPendingTheme(colorsB64, shellB64)
     if (!incomingBackground || revealProgress >= 1) applyPendingTheme()
   }
@@ -572,8 +603,9 @@ Item {
       splitMarker: ""
       onRead: function(chunk) {
         if (checkBgProc.overflow) return
-        // Three file:// URLs, each percent-encoded (up to 3 bytes a byte).
-        if (checkBgProc.buffer.length + chunk.length > 9 * root.maxPathBytes + 32) {
+        // Three paths and three file:// URLs, each URL percent-encoded (up
+        // to 3 bytes a byte).
+        if (checkBgProc.buffer.length + chunk.length > 12 * root.maxPathBytes + 32) {
           checkBgProc.overflow = true
           checkBgProc.buffer = ""
           checkBgProc.signal(15)
