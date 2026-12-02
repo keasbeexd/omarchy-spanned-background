@@ -1,67 +1,267 @@
-#!/usr/bin/bash
-# Validate wallpaper paths that arrive over the `background` IPC target before
-# the shell hands any of them to Qt's image loader.
-#
-# Usage: check-bg <from> <path> <final>
-#
-# Each argument may be empty. Each non-empty one is resolved canonically and
-# must be a regular file (not a symlink, FIFO, socket, device or directory)
-# owned by the current user or by root, the same rule as bin/resolve-bg. The
-# file itself is never opened: `readlink -f` and `stat` only look at inodes, so
-# a FIFO at the named path cannot block this helper or, afterwards, the shell.
-#
-# Prints "<from>\t<path>\t<final>" with each field the canonical path, or empty
-# when that argument was empty or refused. A refused <path> prints nothing at
-# all, so the caller drops the whole request. Tabs and newlines cannot appear
-# in a field: control characters are refused.
+#!/usr/bin/python3 -I
+"""Turn wallpaper paths into files only this plugin names, before Qt sees them.
 
-set -uo pipefail
+Usage: check-bg <from> <path> <final>
 
-MAX_PATH=4096
+Every path that reaches the shell's image loader comes out of here. Checking a
+path and then letting Qt open it by name leaves a gap: whatever sits at that
+name when Qt opens it, a FIFO included, is what Qt reads. So a still is never
+handed over by its own name:
 
-bytelen() { local LC_ALL=C; printf '%s' "${#1}"; }
+1. The argument must be an absolute path or file:// URL, at most 4096 bytes,
+   with no control characters. It is resolved canonically, and the canonical
+   name must be a regular file owned by the current user or by root. Nothing
+   is opened before this, so a FIFO, socket or device is refused unopened.
+2. That name is opened with O_NOFOLLOW | O_NONBLOCK, and the open descriptor
+   is checked again with fstat: a regular file, the same inode as step 1, the
+   same owner rule, at most 256 MiB.
+3. The descriptor's bytes are copied into a snapshot in
+   ~/.cache/keasbeexd.spanned-background/stills, a directory this helper
+   creates mode 0700 and opens without following symlinks. The snapshot is
+   created O_EXCL | O_NOFOLLOW, mode 0600, under a random temporary name and
+   renamed into place, so it is a regular file holding the bytes that were
+   checked.
 
-uid=$(/usr/bin/id -u)
+The shell gets the snapshot's file:// URL and uses it as given. Changing what
+the original path points at afterwards changes nothing Qt opens.
 
-check() {
-  local p=$1 canon owner
-  [ -n "$p" ] || return 1
-  [ "$(bytelen "$p")" -le "$MAX_PATH" ] || return 1
-  case "$p" in
-    *[[:cntrl:]]*) return 1 ;;
-  esac
-  case "$p" in
-    file://*) p=${p#file://} ;;
-  esac
-  case "$p" in
-    /*) ;;
-    *) return 1 ;;
-  esac
-  canon=$(/usr/bin/readlink -e -- "$p" 2>/dev/null | /usr/bin/head -c $((MAX_PATH + 1))) || return 1
-  [ -n "$canon" ] || return 1
-  [ "$(bytelen "$canon")" -le "$MAX_PATH" ] || return 1
-  case "$canon" in
-    /*) ;;
-    *) return 1 ;;
-  esac
-  case "$canon" in
-    *[[:cntrl:]]*) return 1 ;;
-  esac
-  # One lstat of the canonical name: type and owner together. %F is "regular
-  # file" or "regular empty file" only for S_ISREG.
-  local info
-  info=$(/usr/bin/stat -c '%F|%u' -- "$canon" 2>/dev/null) || return 1
-  case "$info" in
-    "regular file|$uid"|"regular file|0"|"regular empty file|$uid"|"regular empty file|0") ;;
-    *) return 1 ;;
-  esac
-  printf '%s' "$canon"
-}
+A video is not copied: the image loader never opens one (the shell's video
+layer plays only the file bin/owe-video reports), so a video gets steps 1 and
+2 and comes back as its canonical file:// URL.
 
-[ "$#" -eq 3 ] || exit 0
+Prints "<from>\t<path>\t<final>", each field a file:// URL, or empty when that
+argument was empty or refused. A refused <path> prints nothing at all, so the
+caller drops the whole request.
 
-path=$(check "$2") || exit 0
-from=$(check "$1") || from=""
-final=$(check "$3") || final=""
+Snapshots are named by the source's device, inode, size and mtime, so the same
+wallpaper reuses its snapshot. The newest few are kept and older ones removed.
+"""
 
-printf '%s\t%s\t%s' "$from" "$path" "$final"
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+from urllib.parse import quote
+
+MAX_PATH = 4096
+MAX_BYTES = 256 * 1024 * 1024
+CHUNK = 1024 * 1024
+KEEP = 8
+STALE_TMP_SECONDS = 60
+VIDEO = re.compile(r"\.(mp4|m4v|mov|webm|mkv|avi)$", re.IGNORECASE)
+EXTENSION = re.compile(r"\.([A-Za-z0-9]{1,8})$")
+SNAPSHOT = re.compile(r"^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+(\.[a-z0-9]{1,8})?$")
+TMP_PREFIX = ".tmp-"
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+UID = os.getuid()
+
+
+class Refused(Exception):
+    pass
+
+
+def owner_ok(st):
+    return st.st_uid in (UID, 0)
+
+
+def too_long(path):
+    return len(path.encode("utf-8", "surrogateescape")) > MAX_PATH
+
+
+def syntax(arg):
+    if not arg or too_long(arg) or CONTROL.search(arg):
+        raise Refused
+    path = arg[7:] if arg.startswith("file://") else arg
+    if not path.startswith("/"):
+        raise Refused
+    return path
+
+
+def open_checked(arg):
+    """Steps 1 and 2: (fd, fstat result, canonical path, is a video)."""
+    path = syntax(arg)
+    try:
+        canon = os.path.realpath(path, strict=True)
+    except (OSError, ValueError):
+        raise Refused
+    if not canon.startswith("/") or CONTROL.search(canon) or too_long(canon):
+        raise Refused
+    is_video = bool(VIDEO.search(canon))
+    try:
+        before = os.stat(canon, follow_symlinks=False)
+    except OSError:
+        raise Refused
+    if not stat.S_ISREG(before.st_mode) or not owner_ok(before):
+        raise Refused
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+    try:
+        fd = os.open(canon, flags)
+    except OSError:
+        raise Refused
+    st = os.fstat(fd)
+    same = (st.st_dev, st.st_ino) == (before.st_dev, before.st_ino)
+    if not (same and stat.S_ISREG(st.st_mode) and owner_ok(st)) or \
+            (not is_video and st.st_size > MAX_BYTES):
+        os.close(fd)
+        raise Refused
+    return fd, st, canon, is_video
+
+
+def private_dir():
+    """Open (creating) the snapshot directory: (dir fd, its real path)."""
+    home = os.environ.get("HOME", "")
+    if not home.startswith("/"):
+        raise Refused
+    cache = os.path.join(home, ".cache")
+    try:
+        os.makedirs(cache, mode=0o700, exist_ok=True)
+        fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        raise Refused
+    try:
+        for name in ("keasbeexd.spanned-background", "stills"):
+            try:
+                os.mkdir(name, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=fd)
+            os.close(fd)
+            fd = sub
+            st = os.fstat(fd)
+            if st.st_uid != UID:
+                raise Refused
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                os.fchmod(fd, 0o700)
+        real = os.readlink(f"/proc/self/fd/{fd}")
+        if not real.startswith("/") or CONTROL.search(real):
+            raise Refused
+    except (Refused, OSError):
+        os.close(fd)
+        raise Refused
+    return fd, real
+
+
+def snapshot(src_fd, st, canon, dir_fd):
+    """Step 3: the snapshot's name in the private directory."""
+    match = EXTENSION.search(canon)
+    ext = "." + match.group(1).lower() if match else ""
+    name = f"{st.st_dev:x}-{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}{ext}"
+    try:
+        have = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        have = None
+    if have is not None:
+        if (stat.S_ISREG(have.st_mode) and have.st_uid == UID and have.st_nlink == 1
+                and have.st_size == st.st_size):
+            os.utime(name, dir_fd=dir_fd, follow_symlinks=False)
+            return name
+        os.unlink(name, dir_fd=dir_fd)
+    tmp = f"{TMP_PREFIX}{os.getpid()}-{secrets.token_hex(8)}"
+    out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                  0o600, dir_fd=dir_fd)
+    try:
+        total = 0
+        while True:
+            chunk = os.read(src_fd, CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_BYTES:
+                raise Refused
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(out, view):]
+        os.close(out)
+        out = -1
+        os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        if out >= 0:
+            os.close(out)
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    return name
+
+
+def prune(dir_fd, keep):
+    """Keep the snapshots just handed out and the newest few; drop the rest."""
+    now = time.time()
+    snaps = []
+    with os.scandir(dir_fd) as it:
+        for entry in it:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if entry.name.startswith(TMP_PREFIX):
+                if now - st.st_mtime > STALE_TMP_SECONDS:
+                    try:
+                        os.unlink(entry.name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+            elif SNAPSHOT.match(entry.name):
+                snaps.append((st.st_mtime, entry.name))
+    snaps.sort(reverse=True)
+    for _, name in snaps[KEEP:]:
+        if name not in keep:
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def file_url(path):
+    return "file://" + "/".join(quote(seg, safe="") for seg in path.split("/"))
+
+
+def main(argv):
+    if len(argv) != 3:
+        return
+    state = {"dir": None}
+    made = []
+
+    def one(arg, required):
+        try:
+            if not arg:
+                raise Refused
+            fd, st, canon, is_video = open_checked(arg)
+        except Refused:
+            if required:
+                raise
+            return ""
+        try:
+            if is_video:
+                return file_url(canon)
+            if state["dir"] is None:
+                state["dir"] = private_dir()
+            dir_fd, real = state["dir"]
+            name = snapshot(fd, st, canon, dir_fd)
+            made.append(name)
+            return file_url(os.path.join(real, name))
+        except (Refused, OSError):
+            if required:
+                raise Refused
+            return ""
+        finally:
+            os.close(fd)
+
+    try:
+        path = one(argv[1], True)
+    except Refused:
+        return
+    fields = [one(argv[0], False), path, one(argv[2], False)]
+    if state["dir"] is not None:
+        try:
+            prune(state["dir"][0], set(made))
+        except OSError:
+            pass
+    sys.stdout.write("\t".join(fields))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

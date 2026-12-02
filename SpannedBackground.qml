@@ -129,14 +129,13 @@ Item {
     return typeof v === "number" && isFinite(v)
   }
 
-  // Path arriving via IPC or via helper stdout. Legitimate wallpaper paths are
-  // short absolute filesystem paths or `file://` URLs; anything else -- an
-  // http(s)/data/qrc URL, a relative path, embedded control characters, or a
-  // string too long to be a real path -- would let a same-UID caller steer
-  // Image.source through Qt's URL layer to fetch remote content or decode a
-  // hostile SVG. Reject rather than sanitise. This is a syntax check only: it
-  // cannot tell a regular file from a FIFO or a device. That is bin/check-bg's
-  // job for IPC paths, and bin/resolve-bg's for the background link.
+  // A path arriving via IPC or from bin/resolve-bg, before it goes to
+  // bin/check-bg. Legitimate wallpaper paths are short absolute filesystem
+  // paths or `file://` URLs; anything else -- an http(s)/data/qrc URL, a
+  // relative path, embedded control characters, or a string too long to be a
+  // real path -- is refused here so it never even reaches the helper. This is
+  // a syntax check only, and its result is never assigned to anything: what
+  // the image loader opens is the snapshot URL bin/check-bg returns.
   function normalisePath(p) {
     if (typeof p !== "string") return ""
     var s = p
@@ -210,19 +209,10 @@ Item {
     }
   }
 
-  function setBackground(path, instant) {
-    var clean = normalisePath(path)
-    if (!clean) return
-    transitionBackground("", clean, clean, instant, false)
-  }
-
-  function transitionBackground(fromPath, path, finalPath, instant, force) {
-    var cleanPath = normalisePath(path)
-    if (!cleanPath) return
-    var cleanFinal = finalPath ? normalisePath(finalPath) : cleanPath
-    if (!cleanFinal) cleanFinal = cleanPath
-    var cleanFrom = normalisePath(fromPath) // may be empty; that is fine
-
+  // Takes only URLs exactly as bin/check-bg printed them (see
+  // applyCheckedBackground): a still is a snapshot in the plugin's private
+  // cache, never the name the caller gave. Nothing here rewrites them.
+  function applyBackground(cleanFrom, cleanPath, cleanFinal, instant, force) {
     if (!force && cleanFinal === currentBackground) return
     currentBackground = cleanFinal
     backgroundVersion += 1
@@ -251,13 +241,22 @@ Item {
     revealProgress = 0
   }
 
-  // IPC paths are checked by bin/check-bg before anything is assigned, so a
-  // FIFO, device or directory named over IPC never reaches Qt's image loader.
-  // One check runs at a time. A request that arrives meanwhile replaces any
-  // queued one: only the newest wallpaper matters.
+  // Every wallpaper, from IPC or from the background link, goes through
+  // bin/check-bg before anything is assigned. The helper copies a checked
+  // still into a snapshot only it names, so Qt's image loader never opens a
+  // path a caller chose, and swapping that path for a FIFO afterwards changes
+  // nothing. One check runs at a time. A request that arrives meanwhile
+  // replaces any queued one: only the newest wallpaper matters, but a queued
+  // theme switch keeps its colors.
   property var queuedIpcRequest: null
 
   function requestBackground(req) {
+    var queued = queuedIpcRequest
+    if (queued && queued.theme && !req.theme) {
+      req.theme = true
+      req.colors = queued.colors
+      req.shell = queued.shell
+    }
     if (!normalisePath(req.path)) {
       // A theme switch still applies its colors when its path is refused,
       // as it did before the check existed.
@@ -283,11 +282,20 @@ Item {
     checkBgProc.running = true
   }
 
+  // The helper prints three file:// URLs (or empty fields). Each is used
+  // verbatim; anything else in a field means the field is dropped.
+  function checkedUrl(field) {
+    return typeof field === "string" && field.substring(0, 8) === "file:///" ? field : ""
+  }
+
   function applyCheckedBackground(req, payload) {
     var fields = String(payload || "").split("\t")
-    var ok = fields.length === 3 && fields[1] !== ""
+    var path = fields.length === 3 ? checkedUrl(fields[1]) : ""
+    var ok = path !== ""
+    var from = ok ? checkedUrl(fields[0]) : ""
+    var last = ok ? (checkedUrl(fields[2]) || path) : ""
     if (req.theme) {
-      if (ok) transitionBackgroundWithTheme(fields[0], fields[1], fields[2] || fields[1], req.colors, req.shell)
+      if (ok) transitionBackgroundWithTheme(from, path, last, req.colors, req.shell)
       else {
         setPendingTheme(req.colors, req.shell)
         if (!incomingBackground || revealProgress >= 1) applyPendingTheme()
@@ -298,7 +306,7 @@ Item {
       console.warn("spanned-background: background path refused (not a regular file owned by you or root)")
       return
     }
-    transitionBackground(fields[0], fields[1], fields[2] || fields[1], req.instant, false)
+    applyBackground(from, path, last, req.instant, false)
   }
 
   function setPendingTheme(colorsB64, shellB64) {
@@ -336,7 +344,7 @@ Item {
   }
 
   function transitionBackgroundWithTheme(fromPath, path, finalPath, colorsB64, shellB64) {
-    transitionBackground(fromPath, path, finalPath, false, true)
+    applyBackground(fromPath, path, finalPath, false, true)
     setPendingTheme(colorsB64, shellB64)
     if (!incomingBackground || revealProgress >= 1) applyPendingTheme()
   }
@@ -542,7 +550,7 @@ Item {
         resolveBgProc.overflow = false
         return
       }
-      root.setBackground(payload, false)
+      root.requestBackground({ from: "", path: payload, final: payload, instant: false })
     }
     onRunningChanged: {
       if (running) resolveBgWatchdog.restart()
@@ -564,7 +572,8 @@ Item {
       splitMarker: ""
       onRead: function(chunk) {
         if (checkBgProc.overflow) return
-        if (checkBgProc.buffer.length + chunk.length > 3 * root.maxPathBytes + 2) {
+        // Three file:// URLs, each percent-encoded (up to 3 bytes a byte).
+        if (checkBgProc.buffer.length + chunk.length > 9 * root.maxPathBytes + 32) {
           checkBgProc.overflow = true
           checkBgProc.buffer = ""
           checkBgProc.signal(15)
@@ -703,7 +712,7 @@ Item {
   Timer { id: pickThemeKillTimer;  interval: 2000;  repeat: false; onTriggered: if (pickThemeProc.running) pickThemeProc.signal(9) }
   Timer { id: resolveBgWatchdog;   interval: 10000; repeat: false; onTriggered: if (resolveBgProc.running) { resolveBgProc.signal(15); resolveBgKillTimer.restart() } }
   Timer { id: resolveBgKillTimer;  interval: 2000;  repeat: false; onTriggered: if (resolveBgProc.running) resolveBgProc.signal(9) }
-  Timer { id: checkBgWatchdog;     interval: 5000;  repeat: false; onTriggered: if (checkBgProc.running)   { checkBgProc.signal(15);   checkBgKillTimer.restart() } }
+  Timer { id: checkBgWatchdog;     interval: 15000; repeat: false; onTriggered: if (checkBgProc.running)   { checkBgProc.signal(15);   checkBgKillTimer.restart() } }
   Timer { id: checkBgKillTimer;    interval: 2000;  repeat: false; onTriggered: if (checkBgProc.running)   checkBgProc.signal(9) }
   Timer { id: spanReadWatchdog;    interval: 5000;  repeat: false; onTriggered: if (spanReadProc.running)  { spanReadProc.signal(15);  spanReadKillTimer.restart() } }
   Timer { id: spanReadKillTimer;   interval: 2000;  repeat: false; onTriggered: if (spanReadProc.running)  spanReadProc.signal(9) }
